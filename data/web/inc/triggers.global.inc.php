@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/functions.roundcube.inc.php';
 if (isset($_POST["quick_release"])) {
 	quarantine('quick_release', $_POST["quick_release"]);
 }

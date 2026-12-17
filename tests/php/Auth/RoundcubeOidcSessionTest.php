@@ -102,16 +102,113 @@ class RoundcubeOidcSessionTest extends TestCase
         $this->assertSame($allowed, \roundcube_sso_validate_oidc_session($pdo));
         if ($allowed) {
             $this->assertSame($id, session_id());
+            $this->assertSame('access-2', $_SESSION['iam_token']);
+            $this->assertSame($tokenFields['refresh_token'] ?? 'refresh-1', $_SESSION['iam_refresh_token']);
+        } else {
+            $this->assertSame([], $_SESSION);
         }
-        $this->assertSame($allowed ? array_replace(self::SESSION, [
-            'iam_token' => 'access-2',
-            'iam_refresh_token' => $tokenFields['refresh_token'] ?? 'refresh-1',
-        ]) : [], $_SESSION);
         $this->assertSame($linkedSubject, $pdo->query('SELECT external_id FROM identity_link')->fetchColumn() ?: null);
         $this->assertCount($requestCount, $history);
         if ($requestCount > 0) {
             parse_str((string) $history[0]['request']->getBody(), $grant);
             $this->assertSame('refresh-1', $grant['refresh_token']);
+        }
+    }
+
+    private function verifiedSession(PDO $pdo, array $nextResponses = [], array $tokenFields = []): void
+    {
+        $json = ['Content-Type' => 'application/json'];
+        $handler = HandlerStack::create(new MockHandler([
+            new Response(200, $json, json_encode(['access_token' => 'access-2', 'refresh_token' => 'refresh-2'] + $tokenFields)),
+            new Response(200, $json, '{"email":"alice@example.org","sub":"subject"}'),
+            ...$nextResponses,
+        ]));
+        $GLOBALS['iam_settings'] = self::SETTINGS;
+        $GLOBALS['iam_provider'] = $this->provider($handler);
+        $_SESSION = self::SESSION;
+        $this->assertTrue(\roundcube_sso_validate_oidc_session($pdo));
+        session_write_close();
+        session_start();
+    }
+
+    public function testBurstReusesVerificationWithoutExtendingItOrIgnoringRevocation(): void
+    {
+        $pdo = $this->mailbox('generic-oidc', 'subject');
+        $this->verifiedSession($pdo, [new Response(400, ['Content-Type' => 'application/json'], '{"error":"invalid_grant"}')]);
+        $this->assertLessThanOrEqual(time() + 10, $_SESSION['roundcube-oidc']['until']);
+        $this->assertTrue(\roundcube_sso_validate_oidc_session($pdo));
+        $_SESSION['roundcube-oidc']['until'] = $deadline = time() + 5;
+        $this->assertTrue(\roundcube_sso_validate_oidc_session($pdo));
+        $this->assertSame($deadline, $_SESSION['roundcube-oidc']['until']);
+        $this->assertSame('refresh-2', $_SESSION['iam_refresh_token']);
+
+        $_SESSION['roundcube-oidc']['until'] = time();
+        $this->assertFalse(\roundcube_sso_validate_oidc_session($pdo));
+        $this->assertSame([], $_SESSION);
+    }
+
+    public function testVerificationEndsAtTokenExpiry(): void
+    {
+        $expiry = time() + 5;
+        $this->verifiedSession($this->mailbox('generic-oidc', 'subject'), [], ['expires' => $expiry]);
+        $this->assertSame($expiry, $_SESSION['roundcube-oidc']['until']);
+    }
+
+    public function testRemovedLinkImmediatelyRevokesVerifiedSession(): void
+    {
+        $pdo = $this->mailbox('generic-oidc', 'subject');
+        $this->verifiedSession($pdo);
+        $pdo->exec('DELETE FROM identity_link');
+        $this->assertFalse(\roundcube_sso_validate_oidc_session($pdo));
+        $this->assertSame([], $_SESSION);
+    }
+
+    public static function changedBindings(): array
+    {
+        return [
+            'relinked mailbox' => ['subject'],
+            'rotated session' => ['session'],
+            'different mailbox' => ['mailbox'],
+            'different client' => ['client'],
+            'new access token' => ['iam_token'],
+            'new refresh token' => ['iam_refresh_token'],
+            'verification due' => ['expiry'],
+        ];
+    }
+
+    #[DataProvider('changedBindings')]
+    public function testUnavailableProviderCannotReusePreviousSuccess(string $change): void
+    {
+        $pdo = $this->mailbox('generic-oidc', 'subject');
+        $this->verifiedSession($pdo, [new Response(503)]);
+        switch ($change) {
+            case 'subject':
+                $pdo->exec("UPDATE identity_link SET external_id = 'other-subject'");
+                break;
+            case 'session':
+                session_regenerate_id(true);
+                break;
+            case 'mailbox':
+                $pdo->exec("UPDATE mailbox SET username = 'bob@example.org'");
+                $pdo->exec("UPDATE identity_link SET username = 'bob@example.org'");
+                $_SESSION['mailcow_cc_username'] = 'bob@example.org';
+                break;
+            case 'client':
+                $GLOBALS['iam_settings']['client_id'] = 'another-client';
+                break;
+            case 'expiry':
+                $_SESSION['roundcube-oidc']['until'] = time();
+                break;
+            default:
+                $_SESSION[$change] = 'replacement';
+        }
+
+        try {
+            \roundcube_sso_validate_oidc_session($pdo);
+            $this->fail('A new verification is required');
+        } catch (\RoundcubeOidcUnavailable $e) {
+            $this->assertArrayNotHasKey('roundcube-oidc', $_SESSION);
+            $this->assertSame(PHP_SESSION_ACTIVE, session_status());
         }
     }
 
@@ -121,6 +218,7 @@ class RoundcubeOidcSessionTest extends TestCase
             'connection failure before refresh' => ['connect', false],
             'malformed refresh token' => ['malformed', false],
             'token service unavailable' => ['503', false],
+            'expired token' => ['expired', true],
             'userinfo unavailable after token rotation' => ['503', true],
             'missing identity after token rotation' => ['{}', true],
             'malformed email after token rotation' => ['{"email":"not an address","sub":"subject"}', true],
@@ -132,8 +230,13 @@ class RoundcubeOidcSessionTest extends TestCase
     public function testOutageDeniesRequestAndSessionCanRecover(string $fault, bool $rotated): void
     {
         $json = ['Content-Type' => 'application/json'];
-        $responses = $rotated ? [new Response(200, $json, '{"access_token":"new","refresh_token":"rotated"}')] : [];
+        $token = ['access_token' => 'new', 'refresh_token' => 'rotated'];
+        if ($fault === 'expired') {
+            $token['expires_in'] = 0;
+        }
+        $responses = $rotated ? [new Response(200, $json, json_encode($token))] : [];
         $responses[] = match ($fault) {
+            'expired' => new Response(200, $json, '{"email":"alice@example.org","sub":"subject"}'),
             'connect' => new \GuzzleHttp\Exception\ConnectException('unavailable', new \GuzzleHttp\Psr7\Request('POST', 'https://idp.test/token')),
             'malformed' => new Response(200, $json, '{"access_token":"new","refresh_token":["invalid"]}'),
             '503' => new Response(503, $json, '{"error":"temporarily_unavailable"}'),

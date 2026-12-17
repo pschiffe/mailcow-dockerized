@@ -2,6 +2,21 @@ location = /rc {
   return 301 /rc/;
 }
 
+# Use mailcow's loopback-only auth listener and its configured PHP-FPM backend.
+location = /roundcube-auth-verify {
+  internal;
+  proxy_pass http://127.0.0.1:65510/roundcube-verify.php;
+  proxy_method GET;
+  proxy_pass_request_body off;
+  proxy_pass_request_headers off;
+  proxy_set_header Content-Length "";
+  proxy_set_header Host $http_host;
+  proxy_set_header Cookie $http_cookie;
+  proxy_set_header User-Agent $http_user_agent;
+  proxy_set_header X-Real-IP $remote_addr;
+  proxy_set_header X-Forwarded-Proto $client_req_scheme;
+}
+
 location /rc/ {
   auth_request /roundcube-auth-verify;
   auth_request_set $roundcube_user $upstream_http_x_user;

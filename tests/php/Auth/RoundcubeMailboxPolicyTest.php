@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Mailcow\Tests\Auth;
 
-use PDO;
+use Pdo\Sqlite;
 use PHPUnit\Framework\Attributes\BackupGlobals;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -18,7 +18,8 @@ class RoundcubeMailboxPolicyTest extends TestCase
     {
         return [
             'eligible' => [[], 1, true, false],
-            'password update required' => [['attributes' => ['force_pw_update' => '1']], 1, true, true],
+            'new password requirement' => [['attributes' => ['force_pw_update' => '1']], 1, false, true],
+            'mailcow already authorized password update' => [['attributes' => ['force_pw_update' => '1']], 1, true, false, true],
             'external authentication does not set local password pending' => [
                 ['authsource' => 'ldap', 'attributes' => ['force_pw_update' => '1']], 1, true, false,
             ],
@@ -33,10 +34,12 @@ class RoundcubeMailboxPolicyTest extends TestCase
     }
 
     #[DataProvider('mailboxes')]
-    public function testMailboxPolicy(?array $mailbox, int $domainActive, bool $eligible, bool $passwordPending): void
+    public function testMailboxPolicy(
+        ?array $mailbox, int $domainActive, bool $eligible, bool $freshLogin, bool $pending = false
+    ): void
     {
-        $pdo = new PDO('sqlite::memory:');
-        $pdo->sqliteCreateFunction('regexp', fn ($pattern, $value) => preg_match('/' . $pattern . '/', $value) === 1, 2);
+        $pdo = new Sqlite('sqlite::memory:');
+        $pdo->createFunction('regexp', fn ($pattern, $value) => preg_match('/' . $pattern . '/', $value) === 1, 2);
         $pdo->exec('CREATE TABLE domain (domain TEXT PRIMARY KEY, active INTEGER)');
         $pdo->exec('CREATE TABLE mailbox (username TEXT PRIMARY KEY, domain TEXT, active INTEGER, kind TEXT, authsource TEXT, attributes TEXT)');
         $pdo->prepare('INSERT INTO domain VALUES (?, ?)')->execute(['example.org', $domainActive]);
@@ -46,9 +49,14 @@ class RoundcubeMailboxPolicyTest extends TestCase
                 $mailbox['authsource'] ?? 'mailcow', json_encode($mailbox['attributes'] ?? []),
             ]);
         }
-        $_SESSION = $eligible ? [] : ['roundcube-sso-return' => true];
+        $_SESSION = $pending ? ['pending_pw_update' => true] : [];
+        if ($freshLogin) {
+            $this->expectException(\RoundcubeFreshLoginRequired::class);
+        } elseif (!$eligible) {
+            $_SESSION['roundcube-sso-return'] = true;
+        }
 
         $this->assertSame($eligible, \roundcube_sso_apply_mailbox_policy($pdo, 'user@example.org'));
-        $this->assertSame($passwordPending ? ['pending_pw_update' => true, 'roundcube-sso-return' => true] : [], $_SESSION);
+        $this->assertSame($pending ? ['pending_pw_update' => true] : [], $_SESSION);
     }
 }

@@ -67,30 +67,27 @@ require_once 'functions.ratelimit.inc.php';
 require_once 'functions.acl.inc.php';
 
 
-$trustedWebmailServices = [
-  getenv('IPV4_NETWORK') . '.248' => 'SOGO',
-  getenv('IPV4_NETWORK') . '.251' => 'ROUNDCUBE',
-];
-$webmailService = $trustedWebmailServices[$post['real_rip']] ?? null;
 $isSOGoRequest = $post['real_rip'] == getenv('IPV4_NETWORK') . '.248';
+$isRoundcubeRequest = $post['real_rip'] === getenv('IPV4_NETWORK') . '.251';
 // real_rip is the address that connected to Dovecot (for proxied connections the proxy), client_ip the client (for logs)
 $client_ip = filter_var($post['client_ip'] ?? '', FILTER_VALIDATE_IP) ? $post['client_ip'] : $post['real_rip'];
 $result = false;
 // set when the password is right, but the account does not allow this login
 $denied = false;
-if ($webmailService !== null) {
+if ($isSOGoRequest || $isRoundcubeRequest) {
   // Trusted webmail clients authenticate with the rotating internal SSO password.
   $sogo_sso_pass = file_get_contents("/etc/sogo-sso/sogo-sso.pass");
   if (!empty($sogo_sso_pass) && $sogo_sso_pass === $post['password']){
+    $webmailService = $isSOGoRequest ? 'SOGO' : 'ROUNDCUBE';
     error_log('MAILCOWAUTH: ' . $webmailService . ' SSO auth for user ' . $post['username']);
     set_sasl_log($post['username'], $client_ip, $webmailService);
     $result = true;
   }
 }
 if ($result === false){
-  // Trusted webmail requests that miss SSO may use app passwords, but not regular protocol access.
-  if ($webmailService !== null) {
-    $service = $webmailService;
+  // If it's a SOGo Request, don't check for protocol access
+  if ($isSOGoRequest) {
+    $service = 'SOGO';
     $post['service'] = 'NONE';
   } else {
     $service = $post['service'];

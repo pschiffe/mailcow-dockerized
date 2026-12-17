@@ -16,7 +16,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           # Match the PHP major/minor of php-fpm-mailcow in docker-compose.yml.
-          php-version: '8.2'
+          php-version: '8.5'
           extensions: pdo_sqlite, mbstring, dom, xmlwriter
           tools: composer:v2
           coverage: none

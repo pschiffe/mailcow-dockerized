@@ -2,6 +2,48 @@
 
 final class RoundcubeOidcUnavailable extends RuntimeException {}
 final class RoundcubeOidcLoginRequired extends RuntimeException {}
+final class RoundcubeFreshLoginRequired extends RuntimeException {}
+
+function roundcube_sso_owner(): ?string {
+  $username = $_SESSION['mailcow_cc_username'] ?? '';
+  $allowed = $_SESSION['sogo-sso-user-allowed'] ?? null;
+  if (($_SESSION['mailcow_cc_role'] ?? '') !== 'user' ||
+    !empty($_SESSION['dual-login']) ||
+    !filter_var($username, FILTER_VALIDATE_EMAIL) ||
+    !is_array($allowed) || !in_array($username, $allowed, true)) {
+    return null;
+  }
+  return $username;
+}
+
+function roundcube_sso_pending(): bool {
+  return !empty($_SESSION['pending_tfa_setup']) ||
+    !empty($_SESSION['pending_pw_update']) ||
+    !empty($_SESSION['pending_mailcow_cc_username']) ||
+    !empty($_SESSION['pending_mailcow_cc_role']) ||
+    !empty($_SESSION['pending_tfa_methods']);
+}
+
+function redirect_to_roundcube_sso(): void {
+  if (empty($_SESSION['roundcube-sso-return']) || roundcube_sso_pending() ||
+    !isset($_SESSION['mailcow_cc_role'])) {
+    return;
+  }
+  unset($_SESSION['roundcube-sso-return']);
+  if (roundcube_sso_owner() !== null) {
+    header('Location: /rc/');
+    exit;
+  }
+}
+
+function roundcube_sso_password(): string {
+  $password = @file_get_contents('/etc/sogo-sso/sogo-sso.pass');
+  if ($password === false || $password === '') {
+    http_response_code(503);
+    exit;
+  }
+  return $password;
+}
 
 // Password-based sessions, including IdP password logins, do not carry OIDC state.
 function roundcube_sso_validate_oidc_session(PDO $pdo): bool {
@@ -11,17 +53,8 @@ function roundcube_sso_validate_oidc_session(PDO $pdo): bool {
 
   require_once __DIR__ . '/functions.inc.php';
   require_once __DIR__ . '/lib/vendor/autoload.php';
-  if (isset($GLOBALS['iam_settings'])) {
-    $settings = $GLOBALS['iam_settings'];
-    $provider = $GLOBALS['iam_provider'] ?? null;
-  } else {
-    // The nginx verifier does not run the interactive UI bootstrap.
-    $settings = identity_provider('get', null, ['hide_sensitive' => false]);
-    $provider = in_array($settings['authsource'] ?? null, ['keycloak', 'generic-oidc'], true)
-      ? identity_provider('init')
-      : null;
-  }
-  if (roundcube_sso_refresh_oidc($pdo, $provider, $settings['authsource'] ?? null)) {
+  $settings = $GLOBALS['iam_settings'] ?? identity_provider('get', null, ['hide_sensitive' => false]);
+  if (roundcube_sso_refresh_oidc($pdo, $settings)) {
     unset($_SESSION['roundcube-reauth']);
     return true;
   }
@@ -32,13 +65,21 @@ function roundcube_sso_validate_oidc_session(PDO $pdo): bool {
   return false;
 }
 
+// Bind a successful check to the current login without storing another copy of the tokens.
+function roundcube_sso_oidc_binding(array $settings, string $subject): string {
+  return hash('sha256', serialize([
+    session_id(), $_SESSION['mailcow_cc_username'], $settings, $subject,
+    $_SESSION['iam_token'], $_SESSION['iam_refresh_token'],
+  ]));
+}
+
 // The interactive mailcow refresh rotates the PHP session ID. An nginx auth
 // subrequest cannot deliver that cookie, so update only the provider tokens.
-function roundcube_sso_refresh_oidc(PDO $pdo, $provider, ?string $source): bool {
+function roundcube_sso_refresh_oidc(PDO $pdo, array $settings): bool {
+  $source = $settings['authsource'] ?? null;
   $username = $_SESSION['mailcow_cc_username'];
   $refresh = $_SESSION['iam_refresh_token'] ?? null;
   if (!in_array($source, ['keycloak', 'generic-oidc'], true) ||
-    !$provider instanceof \League\OAuth2\Client\Provider\AbstractProvider ||
     !is_string($_SESSION['iam_token'] ?? null) || $_SESSION['iam_token'] === '') {
     return false;
   }
@@ -55,7 +96,24 @@ function roundcube_sso_refresh_oidc(PDO $pdo, $provider, ?string $source): bool 
   // Interactive mailcow refresh may store null when the IdP does not rotate
   // its refresh token. We cannot verify this session, but it is not revoked.
   if (!is_string($refresh) || $refresh === '') {
+    unset($_SESSION['roundcube-oidc']);
     throw new RoundcubeOidcLoginRequired();
+  }
+
+  // Reuse only the remote checks during a burst of requests. Never extend a
+  // hit or fall back to a previous success after a failed exchange.
+  $now = time();
+  $verified = $_SESSION['roundcube-oidc'] ?? null;
+  if ($verified !== null && $now < $verified['until'] &&
+    $verified['binding'] === roundcube_sso_oidc_binding($settings, $subject)) {
+    return true;
+  }
+  unset($_SESSION['roundcube-oidc']);
+
+  // The nginx verifier does not run the interactive UI bootstrap.
+  $provider = isset($GLOBALS['iam_settings']) ? ($GLOBALS['iam_provider'] ?? null) : identity_provider('init');
+  if (!$provider instanceof \League\OAuth2\Client\Provider\AbstractProvider) {
+    return false;
   }
   // The provider normally belongs to the interactive UI. Keep the deadlines
   // local, including its existing TLS and proxy settings. No redirect chains.
@@ -103,7 +161,19 @@ function roundcube_sso_refresh_oidc(PDO $pdo, $provider, ?string $source): bool 
     !is_string($info['sub'] ?? null) || trim($info['sub']) === '') {
     throw new RoundcubeOidcUnavailable();
   }
-  return strcasecmp($info['email'], $username) === 0 && $info['sub'] === $subject;
+  if (strcasecmp($info['email'], $username) !== 0 || $info['sub'] !== $subject) {
+    return false;
+  }
+  $expires = $token->getExpires();
+  if ($expires !== null && $expires <= time()) {
+    throw new RoundcubeOidcUnavailable();
+  }
+  $until = $now + 10;
+  $_SESSION['roundcube-oidc'] = [
+    'binding' => roundcube_sso_oidc_binding($settings, $subject),
+    'until' => min($until, $expires ?? $until),
+  ];
+  return true;
 }
 
 // A mailbox can be eligible but still require a password change before SSO.
@@ -122,9 +192,10 @@ function roundcube_sso_apply_mailbox_policy(PDO $pdo, string $username): bool {
     unset($_SESSION['roundcube-sso-return']);
     return false;
   }
-  if ($mailbox['authsource'] === 'mailcow' && intval($attributes['force_pw_update'] ?? 0) === 1) {
-    $_SESSION['pending_pw_update'] = true;
-    $_SESSION['roundcube-sso-return'] = true;
+  // Only mailcow's login flow may authorize changing a password without the old one.
+  if ($mailbox['authsource'] === 'mailcow' && intval($attributes['force_pw_update'] ?? 0) === 1 &&
+    empty($_SESSION['pending_pw_update'])) {
+    throw new RoundcubeFreshLoginRequired();
   }
   return true;
 }

@@ -45,25 +45,30 @@ Please see [the official documentation](https://docs.mailcow.email/) for install
 Roundcube at `/rc/` requires a completed mailbox-owner session. Each SSO request
 rechecks that the mailbox and domain are active, the mailbox is not a resource,
 and it has not been converted to a shared mailbox. A newly required password
-change sends the local mailbox owner back to mailcow before Roundcube can open
-again. For OIDC sessions, Roundcube also verifies that the provider still accepts
+change ends the existing session and requires a fresh mailcow login. Only
+mailcow's login flow can authorize the password change. For OIDC sessions,
+Roundcube also verifies that the provider still accepts
 the session and that the identity still belongs to this mailbox.
+Roundcube reuses a successful provider check for up to 10 seconds in the same
+session, never past the access token's reported expiry. Requests do not extend
+this window. Provider-side revocation can take up to 10 seconds to take effect;
+local mailbox and identity-link checks still run on every request.
 The identity provider must issue a refresh token to the mailcow OIDC client on
 authorization-code login. Enable the provider's refresh-token grant and request
 `offline_access` if the provider requires that scope. Without a refresh token,
 mailcow login can succeed but Roundcube access remains blocked.
 Redis session locking serializes concurrent requests from the same browser so
-they cannot reuse a rotated OIDC refresh token. Run
-`docker compose up -d --no-deps php-fpm-mailcow` to apply the new ini mount;
-a restart alone does not add it.
+they cannot reuse a rotated OIDC refresh token. Recreating PHP-FPM applies the
+session-locking configuration mount; a restart alone does not add it.
 
 Login recovery returns HTTP 403 for a revoked mailbox instead of redirecting
 back to Roundcube. If the eligibility query fails, the SSO secret is missing,
-or the OIDC provider is unavailable, `/rc/` returns HTTP 503 without forwarding
-the request. An unavailable provider or malformed userinfo response does not
-log the user out of mailcow. If mailcow no longer has a refresh token, Roundcube
-offers a new provider login without ending the existing mailcow session. Choosing
-**Sign in again** returns to `/rc/` after login; **return to mailcow** does not.
+or the OIDC provider is unavailable when verification is due, `/rc/` returns
+HTTP 503 without forwarding the request. An unavailable provider or malformed
+userinfo response does not log the user out of mailcow. If mailcow no longer
+has a refresh token, Roundcube offers a new provider login without ending the
+existing mailcow session. Choosing **Sign in again** returns to `/rc/` after
+login; **return to mailcow** does not.
 Opening mailcow in another tab follows its normal landing page during reauthentication. Recovery shows
 provider configuration guidance only after a verified login returns no refresh token.
 
@@ -74,6 +79,22 @@ network. Restart `dovecot-mailcow` after changing the trust configuration.
 Roundcube receives mailcow's effective client scheme, preserving forwarded HTTPS
 when an external reverse proxy terminates TLS. Reload or restart `nginx-mailcow`
 after changing the proxy configuration.
+
+**Manual upgrades:** Schedule downtime. Before updating any bind-mounted files,
+stop nginx so its old Roundcube route cannot use the new SOGo handler without
+Roundcube's access checks. The normal `update.sh` procedure already stops the
+stack before merging.
+
+```sh
+docker compose stop nginx-mailcow
+```
+
+Install the updated fork while nginx is stopped. Then recreate both services
+to clear PHP-FPM's code cache and render the new nginx routes:
+
+```sh
+docker compose up -d --force-recreate --no-deps php-fpm-mailcow nginx-mailcow
+```
 
 ## Cowmunity
 

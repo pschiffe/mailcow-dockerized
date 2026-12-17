@@ -15,7 +15,7 @@ $is_internal_auth = (($_SERVER['SOGO_AUTH_INTERNAL'] ?? '') === '1');
 // Determine service type for protocol access check
 $service = 'NONE';
 if ($is_internal_auth) {
-  $original_uri = $_SERVER['HTTP_X_ORIGINAL_URI'] ?? '';
+  $original_uri = isset($_SERVER['HTTP_X_ORIGINAL_URI']) ? $_SERVER['HTTP_X_ORIGINAL_URI'] : '';
   // match the path nginx routes on
   $route_path = preg_replace('#/{2,}#', '/', rawurldecode(explode('?', $original_uri, 2)[0]));
   if (preg_match('#(^|/)\.\.?(/|$)#', $route_path) === 1) {
@@ -29,90 +29,10 @@ if ($is_internal_auth) {
   elseif (preg_match('#^(/SOGo)?/Microsoft-Server-ActiveSync(/|$)#', $route_path) === 1) {
     $service = 'EAS';
   }
-  elseif (preg_match('#^/rc(/|$)#', $route_path) === 1) {
-    $service = 'ROUNDCUBE';
-  }
 }
 
-// Roundcube accepts only a completed mailbox-owner session. This branch must
-// precede Basic auth so client credentials can never reach check_login().
-if ($service === 'ROUNDCUBE') {
-  require_once $_SERVER['DOCUMENT_ROOT'] . '/inc/vars.inc.php';
-  if (file_exists($_SERVER['DOCUMENT_ROOT'] . '/inc/vars.local.inc.php')) {
-    include_once $_SERVER['DOCUMENT_ROOT'] . '/inc/vars.local.inc.php';
-  }
-  require_once $_SERVER['DOCUMENT_ROOT'] . '/inc/sessions.inc.php';
-  require_once $_SERVER['DOCUMENT_ROOT'] . '/inc/functions.roundcube.inc.php';
-
-  $username = $_SESSION['mailcow_cc_username'] ?? '';
-  $allowed_users = $_SESSION[$session_var_user_allowed] ?? null;
-  $pending_fields = [
-    'pending_tfa_setup',
-    'pending_pw_update',
-    'pending_mailcow_cc_username',
-    'pending_mailcow_cc_role',
-    'pending_tfa_methods',
-  ];
-  $has_pending_state = false;
-  foreach ($pending_fields as $field) {
-    if (!empty($_SESSION[$field])) {
-      $has_pending_state = true;
-      break;
-    }
-  }
-
-  $session_is_allowed = (
-    ($_SESSION['mailcow_cc_role'] ?? '') === 'user' &&
-    empty($_SESSION['dual-login']) &&
-    filter_var($username, FILTER_VALIDATE_EMAIL) !== false &&
-    is_array($allowed_users) &&
-    in_array($username, $allowed_users, true) &&
-    !$has_pending_state
-  );
-  if ($session_is_allowed) {
-    // Recheck current eligibility: the mailbox may have changed since login.
-    try {
-      $pdo = new PDO(
-        $database_type . ":unix_socket=" . $database_sock . ";dbname=" . $database_name,
-        $database_user,
-        $database_pass,
-        [
-          PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-          PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-          PDO::ATTR_EMULATE_PREPARES => false,
-        ]
-      );
-      $session_is_allowed = roundcube_sso_apply_mailbox_policy($pdo, $username) &&
-        roundcube_sso_validate_oidc_session($pdo) &&
-        empty($_SESSION['pending_pw_update']);
-    }
-    catch (RoundcubeOidcLoginRequired $e) {
-      $session_is_allowed = false;
-    }
-    catch (PDOException | RoundcubeOidcUnavailable $e) {
-      error_log('Roundcube SSO eligibility verification unavailable');
-      http_response_code(503);
-      exit;
-    }
-  }
-  if ($session_is_allowed) {
-    $password = @file_get_contents('/etc/sogo-sso/sogo-sso.pass');
-    if ($password === false || $password === '') {
-      http_response_code(503);
-      exit;
-    }
-    header("X-User: $username");
-    header('X-Auth: Basic ' . base64_encode("$username:$password"));
-    header('X-Auth-Type: Basic');
-    exit;
-  }
-
-  http_response_code(401);
-  exit;
-}
-
-// Only DAV and EAS accept Basic credentials.
-elseif (($service === 'DAV' || $service === 'EAS') && isset($_SERVER['PHP_AUTH_USER'])) {
+// validate credentials for basic auth requests
+if ($is_internal_auth && $service != 'NONE' && isset($_SERVER['PHP_AUTH_USER'])) {
   // load prerequisites only when required
   require_once $_SERVER['DOCUMENT_ROOT'] . '/inc/prerequisites.inc.php';
 
